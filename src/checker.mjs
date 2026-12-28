@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { MEMBER_FLAGS, MEMBER_KIND, SECURITY_NAMES } from './dump.mjs';
+import { MEMBER_FLAGS, MEMBER_KIND, SECURITY_NAMES, THREAD_SAFETY_NAMES } from './dump.mjs';
 import { suggestClosest } from './levenshtein.mjs';
 
 const IGNORE_DIRS = new Set([
@@ -57,18 +57,38 @@ const CLASS_ARG_METHODS = new Set([
   'FindFirstAncestorWhichIsA',
 ]);
 
-const RETURN_CLASS_METHODS = new Set([
-  'FindFirstChildOfClass',
-  'FindFirstChildWhichIsA',
-  'FindFirstAncestorOfClass',
-  'FindFirstAncestorWhichIsA',
-]);
-
 const CONTEXT_MAX_SECURITY = {
   game: 0,
   plugin: 1,
   roblox: 3,
 };
+
+const CLIENT_ONLY_SERVICES = new Set([
+  'UserInputService',
+  'ContextActionService',
+  'HapticService',
+  'VRService',
+]);
+
+const SERVER_ONLY_SERVICES = new Set([
+  'ServerStorage',
+  'ServerScriptService',
+  'DataStoreService',
+  'MemoryStoreService',
+  'MessagingService',
+]);
+
+const SERVER_FORBIDDEN_RUNSERVICE = new Set([
+  'RenderStepped',
+  'PreRender',
+  'BindToRenderStep',
+]);
+
+const MODERN_RUNSERVICE = new Map([
+  ['RenderStepped', 'PreRender'],
+  ['Stepped', 'PreSimulation'],
+  ['Heartbeat', 'PostSimulation'],
+]);
 
 const IGNORE_COMMENT_RE = /--\s*(?:rbx-api-guard|api-exists)\s*:\s*ignore\b/i;
 
@@ -132,7 +152,6 @@ function sanitizeLuau(src) {
           i++;
           continue;
         }
-        // End of interpolation expression; resume scanning backtick literal
         interpolationStack.pop();
         out[i] = ' ';
         i++;
@@ -300,7 +319,26 @@ function offsetToLineCol(starts, offset) {
   return { line: lineIdx + 1, column: offset - starts[lineIdx] + 1 };
 }
 
-function createIndexHelpers(index) {
+function buildParallelLines(code) {
+  const lines = code.split('\n');
+  const parallelLines = new Set();
+  let inParallel = false;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const text = lines[idx];
+    if (/\btask\.synchronize\s*\(/.test(text) || /^(?:local\s+|const\s+)?function\b/.test(text)) {
+      inParallel = false;
+    }
+    if (inParallel) parallelLines.add(idx + 1);
+    if (/\btask\.desynchronize\s*\(/.test(text)) {
+      inParallel = true;
+    }
+  }
+
+  return parallelLines;
+}
+
+export function createIndexHelpers(index) {
   const classes = index.classes;
   const enums = index.enums;
   const allClassNames = Object.keys(classes);
@@ -387,6 +425,36 @@ export function detectScriptContext(filePath, override = 'auto') {
   return 'game';
 }
 
+export function detectRunSide(filePath, override = 'auto', meta = {}) {
+  if (override && override !== 'auto') return override;
+  if (meta.datamodelType === 'Server') return 'server';
+  if (meta.datamodelType === 'Client') return 'client';
+  if (meta.className === 'Script') return 'server';
+  if (meta.className === 'LocalScript') return 'client';
+
+  const normalized = filePath.replaceAll('\\', '/').toLowerCase();
+  if (
+    normalized.endsWith('.server.luau') ||
+    normalized.endsWith('.server.lua') ||
+    normalized.includes('serverscriptservice') ||
+    normalized.includes('serverstorage')
+  ) {
+    return 'server';
+  }
+  if (
+    normalized.endsWith('.client.luau') ||
+    normalized.endsWith('.client.lua') ||
+    normalized.endsWith('.local.luau') ||
+    normalized.includes('starterplayerscripts') ||
+    normalized.includes('startercharacterscripts') ||
+    normalized.includes('replicatedfirst') ||
+    normalized.includes('startergui')
+  ) {
+    return 'client';
+  }
+  return 'shared';
+}
+
 function defaultScriptClass(filePath) {
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.server.luau') || lower.endsWith('.server.lua')) return 'Script';
@@ -418,12 +486,17 @@ function collectVarTypes(src, code, helpers, filePath) {
   varTypes.set('script', defaultScriptClass(filePath));
 
   const declRe = /\b(?:local|const)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*)\??)?\s*=\s*([^\n;]+)/g;
+  const decls = [];
   let match;
   while ((match = declRe.exec(code)) !== null) {
-    const varName = match[1];
-    const typeAnnot = match[2];
-    const rhsRaw = src.slice(match.index + match[0].length - match[3].length, match.index + match[0].length).trim();
+    const rhsRaw = src
+      .slice(match.index + match[0].length - match[3].length, match.index + match[0].length)
+      .trim();
+    decls.push({ varName: match[1], typeAnnot: match[2], rhsRaw });
+  }
 
+  // Pass 1: direct constructors, services, annotations, well-known WaitForChild
+  for (const { varName, typeAnnot, rhsRaw } of decls) {
     if (typeAnnot && helpers.classes[typeAnnot]) {
       assign(varName, typeAnnot);
       continue;
@@ -453,12 +526,6 @@ function collectVarTypes(src, code, helpers, filePath) {
       continue;
     }
 
-    const cloneMatch = /^([A-Za-z_][A-Za-z0-9_]*):Clone\(\s*\)/.exec(rhsRaw);
-    if (cloneMatch && varTypes.has(cloneMatch[1])) {
-      assign(varName, varTypes.get(cloneMatch[1]));
-      continue;
-    }
-
     if (/^\{/.test(rhsRaw) || /^function\b/.test(rhsRaw)) {
       if (varTypes.has(varName)) {
         varTypes.delete(varName);
@@ -475,6 +542,38 @@ function collectVarTypes(src, code, helpers, filePath) {
       const pMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\??\s*$/.exec(rawParam);
       if (pMatch && helpers.classes[pMatch[2]]) {
         assign(pMatch[1], pMatch[2]);
+      }
+    }
+  }
+
+  // Pass 2: property/return-type chaining (e.g. workspace.CurrentCamera, TweenService:Create, y:Clone())
+  for (const { varName, rhsRaw } of decls) {
+    if (varTypes.has(varName) || ambiguous.has(varName)) continue;
+
+    const cloneMatch = /^([A-Za-z_][A-Za-z0-9_]*):Clone\(\s*\)/.exec(rhsRaw);
+    if (cloneMatch && varTypes.has(cloneMatch[1])) {
+      assign(varName, varTypes.get(cloneMatch[1]));
+      continue;
+    }
+
+    const methodCallMatch = /^([A-Za-z_][A-Za-z0-9_]*):([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhsRaw);
+    if (methodCallMatch && varTypes.has(methodCallMatch[1])) {
+      const recvClass = varTypes.get(methodCallMatch[1]);
+      const found = helpers.getAllMembers(recvClass).get(methodCallMatch[2]);
+      const retType = found?.tuple[5];
+      if (retType && helpers.classes[retType]) {
+        assign(varName, retType);
+        continue;
+      }
+    }
+
+    const propChainMatch = /^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()/.exec(rhsRaw);
+    if (propChainMatch && varTypes.has(propChainMatch[1])) {
+      const recvClass = varTypes.get(propChainMatch[1]);
+      const found = helpers.getAllMembers(recvClass).get(propChainMatch[2]);
+      const valType = found?.tuple[5];
+      if (valType && helpers.classes[valType]) {
+        assign(varName, valType);
       }
     }
   }
@@ -510,17 +609,179 @@ function checkMemberSecurity(memberName, owner, tuple, isWrite, maxSec, isMethod
   };
 }
 
+function checkMemberThreadSafety(memberName, owner, tuple, isWrite, isMethod, inParallel) {
+  if (!inParallel) return null;
+  const ts = tuple[4] ?? 0;
+  if (isMethod && ts === 0) {
+    return {
+      rule: 'thread-safety',
+      severity: 'error',
+      message: `${owner}:${memberName}() is ThreadSafety=Unsafe and cannot run in parallel (after task.desynchronize).`,
+    };
+  }
+  if (!isMethod && !isWrite && ts === 0) {
+    return {
+      rule: 'thread-safety',
+      severity: 'error',
+      message: `${owner}.${memberName} (read) is ThreadSafety=Unsafe and cannot run in parallel (after task.desynchronize).`,
+    };
+  }
+  if (!isMethod && isWrite && ts !== 2) {
+    const tsName = THREAD_SAFETY_NAMES[ts] || 'Unsafe';
+    return {
+      rule: 'thread-safety',
+      severity: 'error',
+      message: `${owner}.${memberName} (write) is ThreadSafety=${tsName} and cannot be mutated in parallel (after task.desynchronize).`,
+    };
+  }
+  return null;
+}
+
+function checkResolvedMethod(
+  offset,
+  label,
+  className,
+  methodName,
+  helpers,
+  context,
+  runSide,
+  inParallel,
+  report
+) {
+  const maxSec = CONTEXT_MAX_SECURITY[context] ?? 0;
+  const members = helpers.getAllMembers(className);
+  const found = members.get(methodName);
+
+  if (!found) {
+    const fnNames = [];
+    const propNames = [];
+    for (const [mName, info] of members) {
+      if (info.tuple[0] === MEMBER_KIND.Function) fnNames.push(mName);
+      else if (info.tuple[0] === MEMBER_KIND.Property) propNames.push(mName);
+    }
+    const fnHint = suggestClosest(methodName, fnNames);
+    const anyHint = fnHint || suggestClosest(methodName, propNames);
+    const extra = !fnHint && anyHint ? ' (property, not a method)' : '';
+    report(
+      offset,
+      'unknown-method',
+      `${label}(): ${className} has no method ${methodName}.${formatSuggestion(anyHint ? `${anyHint}${extra}` : null)}`
+    );
+    return;
+  }
+
+  const { tuple, owner } = found;
+  if (tuple[0] !== MEMBER_KIND.Function) {
+    report(offset, 'not-a-method', `${label}(): ${owner}.${methodName} is not a method.`);
+    return;
+  }
+  if (runSide === 'server' && owner === 'RunService' && SERVER_FORBIDDEN_RUNSERVICE.has(methodName)) {
+    report(offset, 'wrong-side', `${label}(): RunService:${methodName}() is client-only and fails on the server.`);
+    return;
+  }
+  if (tuple[3] & MEMBER_FLAGS.NOT_SCRIPTABLE) {
+    report(offset, 'not-scriptable', `${label}(): ${owner}.${methodName} is NotScriptable.`);
+    return;
+  }
+  const secErr = checkMemberSecurity(methodName, owner, tuple, false, maxSec, true);
+  if (secErr) {
+    report(offset, secErr.rule, `${label}(): ${secErr.message}`);
+    return;
+  }
+  const tsErr = checkMemberThreadSafety(methodName, owner, tuple, false, true, inParallel);
+  if (tsErr) {
+    report(offset, tsErr.rule, `${label}(): ${tsErr.message}`);
+  }
+}
+
+function checkResolvedProperty(
+  offset,
+  label,
+  className,
+  propName,
+  isWrite,
+  helpers,
+  stringLiterals,
+  context,
+  runSide,
+  inParallel,
+  checkDeprecated,
+  checkModern,
+  report
+) {
+  const maxSec = CONTEXT_MAX_SECURITY[context] ?? 0;
+  const members = helpers.getAllMembers(className);
+  const found = members.get(propName);
+
+  if (!found) {
+    if (helpers.isContainerClass(className) || stringLiterals.has(propName)) return;
+    const hint = suggestClosest(propName, members.keys());
+    report(
+      offset,
+      'unknown-property',
+      `${label}: ${className} has no property ${propName}.${formatSuggestion(hint)}`
+    );
+    return;
+  }
+
+  const { tuple, owner } = found;
+  if (runSide === 'server' && owner === 'Players' && propName === 'LocalPlayer') {
+    report(offset, 'wrong-side', `${label}: Players.LocalPlayer is always nil on the server.`);
+    return;
+  }
+  if (runSide === 'server' && owner === 'RunService' && SERVER_FORBIDDEN_RUNSERVICE.has(propName)) {
+    report(offset, 'wrong-side', `${label}: RunService.${propName} is client-only and does not fire on the server.`);
+    return;
+  }
+  if (tuple[3] & MEMBER_FLAGS.NOT_SCRIPTABLE) {
+    report(offset, 'not-scriptable', `${label}: ${owner}.${propName} is NotScriptable.`);
+    return;
+  }
+  if (isWrite && (tuple[3] & MEMBER_FLAGS.READ_ONLY)) {
+    report(offset, 'read-only', `${label}: ${owner}.${propName} is ReadOnly.`);
+    return;
+  }
+  const secErr = checkMemberSecurity(propName, owner, tuple, isWrite, maxSec, false);
+  if (secErr) {
+    report(offset, secErr.rule, `${label}: ${secErr.message}`);
+    return;
+  }
+  const tsErr = checkMemberThreadSafety(propName, owner, tuple, isWrite, false, inParallel);
+  if (tsErr) {
+    report(offset, tsErr.rule, `${label}: ${tsErr.message}`);
+    return;
+  }
+  if (checkModern && owner === 'RunService' && MODERN_RUNSERVICE.has(propName)) {
+    report(
+      offset,
+      'legacy-api',
+      `${label}: RunService.${propName} is legacy — prefer RunService.${MODERN_RUNSERVICE.get(propName)}.`,
+      'warning'
+    );
+    return;
+  }
+  if (checkDeprecated && (tuple[3] & MEMBER_FLAGS.DEPRECATED)) {
+    const pref = tuple[7] ? ` Use ${tuple[7]} instead.` : '';
+    report(offset, 'deprecated', `${label}: ${owner}.${propName} is deprecated.${pref}`, 'warning');
+  }
+}
+
 /**
- * Checks Luau source code against a compiled API index.
+ * Checks Luau source code against a compiled v2 API index.
  */
 export function checkSource(src, filePath, index, options = {}) {
   const context = detectScriptContext(filePath, options.context);
-  const maxSec = CONTEXT_MAX_SECURITY[context] ?? 0;
+  const runSide = detectRunSide(filePath, options.side, {
+    datamodelType: options.datamodelType,
+    className: options.className,
+  });
   const checkDeprecated = Boolean(options.deprecated);
+  const checkModern = Boolean(options.modern);
 
   const helpers = options.helpers || createIndexHelpers(index);
   const { code, stringLiterals, ignoreLines } = sanitizeLuau(src);
   const lineStarts = buildLineStarts(src);
+  const parallelLines = buildParallelLines(code);
   const varTypes = collectVarTypes(src, code, helpers, filePath);
 
   const findings = [];
@@ -529,11 +790,13 @@ export function checkSource(src, filePath, index, options = {}) {
   const report = (offset, rule, message, severity = 'error') => {
     const { line, column } = offsetToLineCol(lineStarts, offset);
     if (ignoreLines.has(line)) return;
-    const key = `${line}:${column}:${rule}:${message}`;
+    const key = `${line}:${column}:${rule}`;
     if (seen.has(key)) return;
     seen.add(key);
     findings.push({ file: filePath, line, column, rule, severity, message });
   };
+
+  const isParallelAt = (offset) => parallelLines.has(offsetToLineCol(lineStarts, offset).line);
 
   let match;
 
@@ -553,7 +816,7 @@ export function checkSource(src, filePath, index, options = {}) {
     }
   }
 
-  // 2. game:GetService("ServiceName")
+  // 2. game:GetService("ServiceName") + client/server boundary check
   const getSvcRe = /:GetService\(\s*["']/g;
   while ((match = getSvcRe.exec(code)) !== null) {
     const svcMatch = /^:GetService\(\s*["']([A-Za-z0-9_]+)["']/.exec(src.slice(match.index));
@@ -566,6 +829,10 @@ export function checkSource(src, filePath, index, options = {}) {
     } else if (cls.sv !== 1) {
       const hint = suggestClosest(serviceName, helpers.serviceNames);
       report(match.index, 'not-a-service', `GetService("${serviceName}"): class is not a Service.${formatSuggestion(hint)}`);
+    } else if (runSide === 'server' && CLIENT_ONLY_SERVICES.has(serviceName)) {
+      report(match.index, 'wrong-side', `GetService("${serviceName}"): client-only service used on the server.`);
+    } else if (runSide === 'client' && SERVER_ONLY_SERVICES.has(serviceName)) {
+      report(match.index, 'wrong-side', `GetService("${serviceName}"): server-only service used on the client.`);
     }
   }
 
@@ -612,84 +879,171 @@ export function checkSource(src, filePath, index, options = {}) {
     const className = varTypes.get(receiver);
     if (!className) continue;
 
-    const members = helpers.getAllMembers(className);
-    const found = members.get(methodName);
-    if (!found) {
-      const fnNames = [];
-      const propNames = [];
-      for (const [mName, info] of members) {
-        if (info.tuple[0] === MEMBER_KIND.Function) fnNames.push(mName);
-        else if (info.tuple[0] === MEMBER_KIND.Property) propNames.push(mName);
-      }
-      const fnHint = suggestClosest(methodName, fnNames);
-      const anyHint = fnHint || suggestClosest(methodName, propNames);
-      const extra = !fnHint && anyHint ? ' (property, not a method)' : '';
+    if (checkModern && className === 'Humanoid' && methodName === 'LoadAnimation') {
       report(
         match.index,
-        'unknown-method',
-        `${receiver}:${methodName}(): ${className} has no method ${methodName}.${formatSuggestion(anyHint ? `${anyHint}${extra}` : null)}`
+        'legacy-api',
+        `${receiver}:LoadAnimation(): Humanoid:LoadAnimation is deprecated — prefer Animator:LoadAnimation.`,
+        'warning'
       );
-      continue;
     }
 
-    const { tuple, owner } = found;
-    if (tuple[0] !== MEMBER_KIND.Function) {
-      report(match.index, 'not-a-method', `${receiver}:${methodName}(): ${owner}.${methodName} is not a method.`);
-      continue;
-    }
-    if (tuple[3] & MEMBER_FLAGS.NOT_SCRIPTABLE) {
-      report(match.index, 'not-scriptable', `${receiver}:${methodName}(): ${owner}.${methodName} is NotScriptable.`);
-      continue;
-    }
-    const secErr = checkMemberSecurity(methodName, owner, tuple, false, maxSec, true);
-    if (secErr) report(match.index, secErr.rule, `${receiver}:${methodName}(): ${secErr.message}`);
-    else if (checkDeprecated && (tuple[3] & MEMBER_FLAGS.DEPRECATED)) {
-      const pref = tuple[4] ? ` Use ${tuple[4]} instead.` : '';
-      report(match.index, 'deprecated', `${receiver}:${methodName}(): ${owner}.${methodName} is deprecated.${pref}`, 'warning');
+    checkResolvedMethod(
+      match.index,
+      `${receiver}:${methodName}`,
+      className,
+      methodName,
+      helpers,
+      context,
+      runSide,
+      isParallelAt(match.index),
+      report
+    );
+
+    if (checkDeprecated) {
+      const found = helpers.getAllMembers(className).get(methodName);
+      if (found && found.tuple[0] === MEMBER_KIND.Function && (found.tuple[3] & MEMBER_FLAGS.DEPRECATED)) {
+        const pref = found.tuple[7] ? ` Use ${found.tuple[7]} instead.` : '';
+        report(
+          match.index,
+          'deprecated',
+          `${receiver}:${methodName}(): ${found.owner}.${methodName} is deprecated.${pref}`,
+          'warning'
+        );
+      }
     }
   }
 
-  // 6. Property accesses on typed/inferred receivers: recv.Prop
-  const propRe = /(?<![A-Za-z0-9_.:])([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()/g;
+  // 6. Dot-vs-colon and Event-called checks: recv.Member(
+  const dotCallRe = /(?<![A-Za-z0-9_.:])([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  while ((match = dotCallRe.exec(code)) !== null) {
+    const before = code.slice(Math.max(0, match.index - 12), match.index);
+    if (/\bfunction\s+$/.test(before)) continue;
+
+    const receiver = match[1];
+    const memberName = match[2];
+    const className = varTypes.get(receiver);
+    if (!className) continue;
+
+    const found = helpers.getAllMembers(className).get(memberName);
+    if (!found) continue;
+    const { tuple, owner } = found;
+
+    if (tuple[0] === MEMBER_KIND.Function) {
+      report(
+        match.index,
+        'dot-vs-colon',
+        `${receiver}.${memberName}(): Expected ':' not '.' calling method ${owner}:${memberName}().`
+      );
+    } else if (tuple[0] === MEMBER_KIND.Event) {
+      report(
+        match.index,
+        'event-called',
+        `${receiver}.${memberName}(): ${owner}.${memberName} is an Event — use ${receiver}.${memberName}:Connect(...) instead.`
+      );
+    } else if (tuple[0] === MEMBER_KIND.Property) {
+      report(
+        match.index,
+        'not-a-function',
+        `${receiver}.${memberName}(): ${owner}.${memberName} is a Property, not a function.`
+      );
+    }
+  }
+
+  // 7. Property accesses on typed/inferred receivers: recv.Prop
+  const propRe = /(?<![A-Za-z0-9_.:])([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()/g;
   while ((match = propRe.exec(code)) !== null) {
     const receiver = match[1];
     const propName = match[2];
     const className = varTypes.get(receiver);
     if (!className) continue;
 
-    // Skip declaration keywords (e.g. `local.x` impossible, or `function foo.bar`)
     const before = code.slice(Math.max(0, match.index - 12), match.index);
     if (/\bfunction\s+$/.test(before)) continue;
 
-    const members = helpers.getAllMembers(className);
-    const found = members.get(propName);
     const isWrite = isWriteAccess(code, match.index + match[0].length);
+    checkResolvedProperty(
+      match.index,
+      `${receiver}.${propName}`,
+      className,
+      propName,
+      isWrite,
+      helpers,
+      stringLiterals,
+      context,
+      runSide,
+      isParallelAt(match.index),
+      checkDeprecated,
+      checkModern,
+      report
+    );
+  }
 
-    if (!found) {
-      if (helpers.isContainerClass(className) || stringLiterals.has(propName)) continue;
-      const hint = suggestClosest(propName, members.keys());
+  // 8. Inline 2-hop chains: recv.Prop:Method( and recv.Prop.SubProp
+  const chainMethodRe = /(?<![A-Za-z0-9_.:])([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*):([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  while ((match = chainMethodRe.exec(code)) !== null) {
+    const [, receiver, propName, methodName] = match;
+    const recvClass = varTypes.get(receiver);
+    if (!recvClass) continue;
+    const propInfo = helpers.getAllMembers(recvClass).get(propName);
+    const propType = propInfo?.tuple[5];
+    if (!propType || !helpers.classes[propType]) continue;
+
+    const methodOffset = match.index + receiver.length + 1 + propName.length + 1;
+    checkResolvedMethod(
+      methodOffset,
+      `${receiver}.${propName}:${methodName}`,
+      propType,
+      methodName,
+      helpers,
+      context,
+      runSide,
+      isParallelAt(methodOffset),
+      report
+    );
+  }
+
+  const chainPropRe = /(?<![A-Za-z0-9_.:])([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()/g;
+  while ((match = chainPropRe.exec(code)) !== null) {
+    const [, receiver, propName, subPropName] = match;
+    const recvClass = varTypes.get(receiver);
+    if (!recvClass) continue;
+    const propInfo = helpers.getAllMembers(recvClass).get(propName);
+    const propType = propInfo?.tuple[5];
+    if (!propType || !helpers.classes[propType]) continue;
+
+    const subOffset = match.index + receiver.length + 1 + propName.length + 1;
+    const isWrite = isWriteAccess(code, match.index + match[0].length);
+    checkResolvedProperty(
+      subOffset,
+      `${receiver}.${propName}.${subPropName}`,
+      propType,
+      subPropName,
+      isWrite,
+      helpers,
+      stringLiterals,
+      context,
+      runSide,
+      isParallelAt(subOffset),
+      checkDeprecated,
+      checkModern,
+      report
+    );
+  }
+
+  // 9. Modern bare global legacy calls: wait(), spawn(), delay()
+  if (checkModern) {
+    const bareLegacyRe = /(?<![A-Za-z0-9_.:])(wait|spawn|delay)\s*\(/g;
+    while ((match = bareLegacyRe.exec(code)) !== null) {
+      const before = code.slice(Math.max(0, match.index - 12), match.index);
+      if (/\bfunction\s+$/.test(before)) continue;
+      const fnName = match[1];
       report(
         match.index,
-        'unknown-property',
-        `${receiver}.${propName}: ${className} has no property ${propName}.${formatSuggestion(hint)}`
+        'legacy-api',
+        `${fnName}() is legacy — prefer task.${fnName}().`,
+        'warning'
       );
-      continue;
-    }
-
-    const { tuple, owner } = found;
-    if (tuple[3] & MEMBER_FLAGS.NOT_SCRIPTABLE) {
-      report(match.index, 'not-scriptable', `${receiver}.${propName}: ${owner}.${propName} is NotScriptable.`);
-      continue;
-    }
-    if (isWrite && (tuple[3] & MEMBER_FLAGS.READ_ONLY)) {
-      report(match.index, 'read-only', `${receiver}.${propName}: ${owner}.${propName} is ReadOnly.`);
-      continue;
-    }
-    const secErr = checkMemberSecurity(propName, owner, tuple, isWrite, maxSec);
-    if (secErr) report(match.index, secErr.rule, `${receiver}.${propName}: ${secErr.message}`);
-    else if (checkDeprecated && (tuple[3] & MEMBER_FLAGS.DEPRECATED)) {
-      const pref = tuple[4] ? ` Use ${tuple[4]} instead.` : '';
-      report(match.index, 'deprecated', `${receiver}.${propName}: ${owner}.${propName} is deprecated.${pref}`, 'warning');
     }
   }
 

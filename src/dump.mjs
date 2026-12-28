@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+export const INDEX_SCHEMA_VERSION = 2;
+
 export const SECURITY_NAMES = [
   'None',
   'PluginSecurity',
@@ -13,12 +15,17 @@ export const SECURITY_NAMES = [
 
 const SECURITY_TO_ID = new Map(SECURITY_NAMES.map((name, idx) => [name, idx]));
 
+export const THREAD_SAFETY_NAMES = ['Unsafe', 'ReadSafe', 'Safe'];
+const THREAD_SAFETY_TO_ID = new Map(THREAD_SAFETY_NAMES.map((name, idx) => [name, idx]));
+
 export const MEMBER_KIND = {
   Property: 0,
   Function: 1,
   Event: 2,
   Callback: 3,
 };
+
+export const MEMBER_KIND_NAMES = ['Property', 'Function', 'Event', 'Callback'];
 
 export const MEMBER_FLAGS = {
   DEPRECATED: 1,
@@ -48,6 +55,11 @@ function toSecurityId(value) {
   return SECURITY_TO_ID.get(value) ?? 0;
 }
 
+function toThreadSafetyId(value) {
+  if (typeof value !== 'string') return 0;
+  return THREAD_SAFETY_TO_ID.get(value) ?? 0;
+}
+
 function extractStringTags(tags) {
   const result = new Set();
   if (!Array.isArray(tags)) return result;
@@ -67,8 +79,28 @@ function extractPreferredName(tags) {
   return null;
 }
 
+function formatTypeName(typeObj) {
+  if (!typeObj) return '';
+  if (Array.isArray(typeObj)) {
+    return typeObj.map((t) => t?.Name || 'any').join(', ');
+  }
+  return typeof typeObj.Name === 'string' ? typeObj.Name : '';
+}
+
+function formatParams(params) {
+  if (!Array.isArray(params) || params.length === 0) return '';
+  return params
+    .map((p) => {
+      const typeName = formatTypeName(p.Type) || 'any';
+      const opt = p.Default !== undefined ? '?' : '';
+      return `${p.Name}${opt}: ${typeName}`;
+    })
+    .join(', ');
+}
+
 /**
- * Compiles a raw Roblox Full-API-Dump.json object into a compact lookup index.
+ * Compiles a raw Roblox Full-API-Dump.json object into a compact v2 lookup index.
+ * Member tuple: [kind, readSec, writeSec, flags, threadSafety, typeName, paramsSig, preferred?]
  */
 export function buildApiIndex(dump, meta = {}) {
   if (!dump || !Array.isArray(dump.Classes) || !Array.isArray(dump.Enums)) {
@@ -111,7 +143,15 @@ export function buildApiIndex(dump, meta = {}) {
       if (mTags.has('NotScriptable')) flags |= MEMBER_FLAGS.NOT_SCRIPTABLE;
       if (mTags.has('ReadOnly')) flags |= MEMBER_FLAGS.READ_ONLY;
 
-      const tuple = [kind, readSec, writeSec, flags];
+      const ts = toThreadSafetyId(member.ThreadSafety);
+      const typeName =
+        kind === MEMBER_KIND.Property
+          ? formatTypeName(member.ValueType)
+          : formatTypeName(member.ReturnType);
+      const paramsSig =
+        kind === MEMBER_KIND.Property ? '' : formatParams(member.Parameters);
+
+      const tuple = [kind, readSec, writeSec, flags, ts, typeName, paramsSig];
       const preferred = extractPreferredName(member.Tags);
       if (preferred) tuple.push(preferred);
 
@@ -138,7 +178,7 @@ export function buildApiIndex(dump, meta = {}) {
   }
 
   return {
-    schemaVersion: 1,
+    schemaVersion: INDEX_SCHEMA_VERSION,
     version: meta.version || String(dump.Version ?? 'unknown'),
     clientVersionUpload: meta.clientVersionUpload || null,
     source: meta.source || 'unknown',
@@ -205,5 +245,7 @@ export function loadCachedIndex(cacheDir = getCacheDir()) {
   const indexPath = getIndexPath(cacheDir);
   if (!fs.existsSync(indexPath)) return null;
   const raw = fs.readFileSync(indexPath, 'utf8');
-  return JSON.parse(raw);
+  const parsed = JSON.parse(raw);
+  if (parsed?.schemaVersion !== INDEX_SCHEMA_VERSION) return null;
+  return parsed;
 }

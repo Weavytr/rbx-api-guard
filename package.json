@@ -1,0 +1,44 @@
+{
+  "name": "rbx-api-guard",
+  "version": "0.1.0",
+  "description": "Fast, zero-dependency Roblox API & security capability validator + Claude Code / Cursor hook for .luau files",
+  "type": "module",
+  "license": "MIT",
+  "author": "Weavy",
+  "keywords": [
+    "roblox",
+    "luau",
+    "claude-code",
+    "cursor",
+    "ai-agents",
+    "hook",
+    "linter",
+    "api-dump",
+    "cli"
+  ],
+  "bin": {
+    "rbx-api-guard": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "sync": "node ./bin/cli.mjs sync",
+    "check": "node ./bin/cli.mjs check"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Weavytr/rbx-api-guard.git"
+  },
+  "homepage": "https://github.com/Weavytr/rbx-api-guard#readme",
+  "bugs": {
+    "url": "https://github.com/Weavytr/rbx-api-guard/issues"
+  }
+}
